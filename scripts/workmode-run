@@ -4,25 +4,87 @@
 # workspace on the requested screen. Finally focus the mode's focus workspace.
 #
 #   workmode-run <mode-id> [config]
+#   workmode-run --secure   make the settings and state files owner-only
+#   workmode-run --init     create a starter settings file if there is none
 #
-# Config: ~/.config/omarchy/workmodes.json (see the plugin README).
+# Config: ~/.config/omarchy/workmodes.json (see the plugin README). The "exec"
+# entries in it are commands that run as you.
 set -uo pipefail
 
-mode_id="${1:?usage: workmode-run <mode-id> [config]}"
-config="${2:-$HOME/.config/omarchy/workmodes.json}"
+default_config="$HOME/.config/omarchy/workmodes.json"
+state_dir="$HOME/.local/state/omarchy"
+state_file="$state_dir/workmode-current"
 
-mode=$(jq -c --arg id "$mode_id" '.modes[] | select(.id == $id)' "$config")
+# Keep our files owner-only, also those written by older versions or by your
+# editor. Only the mode changes, never the content.
+private() {
+  local path mode
+  for path; do
+    [[ -f $path && -O $path ]] || continue
+    mode=$(stat -Lc %a -- "$path") || continue
+    [[ $mode == *00 ]] || chmod go= -- "$path"
+  done
+}
+
+init_config() {
+  [[ -e $default_config || -L $default_config ]] && return 0
+  mkdir -p "$(dirname "$default_config")" || return 1
+  # noclobber: an existing file is never replaced.
+  (
+    umask 077
+    set -C
+    cat >"$default_config" <<'JSON'
+{
+  "modes": [
+    {
+      "id": "development",
+      "name": "Development",
+      "description": "A terminal and a browser",
+      "focus": "1",
+      "apps": [
+        { "name": "Terminal", "exec": "xdg-terminal-exec", "match": "(?i)(foot|ghostty|alacritty|kitty)", "workspace": "1" },
+        { "name": "Browser", "exec": "omarchy-launch-browser", "match": "(?i)(chromium|chrome|brave|firefox|zen)", "workspace": "2" }
+      ]
+    }
+  ]
+}
+JSON
+  )
+}
+
+private "$default_config" "$state_file"
+
+case "${1:-}" in
+  --secure) exit 0 ;;
+  --init) init_config; exit ;;
+  "") echo "usage: workmode-run <mode-id> [config] | --secure | --init" >&2; exit 2 ;;
+esac
+
+mode_id="$1"
+config="${2:-$default_config}"
+private "$config"
+
+# Notifications and jq arguments are visible in the process list, so mode and
+# app names are not put in them.
+mode=$(id="$mode_id" jq -c '.modes[] | select(.id == env.id)' "$config" 2>/dev/null)
 if [[ -z $mode ]]; then
-  omarchy-notification-send -g 󰕮 "Work mode not found" "$mode_id"
+  omarchy-notification-send -g 󰕮 "Work mode not set up" "Check ~/.config/omarchy/workmodes.json"
   exit 1
 fi
 
-lua_str() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+# Quote a value as a Lua string literal for hyprctl dispatch.
+lua_str() {
+  local s=${1//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/\\r}
+  printf '"%s"' "$s"
+}
 
 monitors=$(hyprctl monitors -j)
 external=$(jq -r '[.[] | select(.name | test("^(eDP|LVDS|DSI)-") | not)][0].name // empty' <<<"$monitors")
 internal=$(jq -r '[.[] | select(.name | test("^(eDP|LVDS|DSI)-"))][0].name // empty' <<<"$monitors")
-fallback=$(jq -r '.[0].name' <<<"$monitors")
+fallback=$(jq -r '.[0].name // empty' <<<"$monitors")
 
 # "external" | "internal" | a connector name | a description fragment
 resolve_monitor() {
@@ -30,17 +92,22 @@ resolve_monitor() {
     ""|any) echo "" ;;
     external) echo "${external:-${internal:-$fallback}}" ;;
     internal) echo "${internal:-${external:-$fallback}}" ;;
-    *) jq -r --arg m "$1" '[.[] | select(.name == $m or (.description | contains($m)))][0].name // empty' <<<"$monitors" ;;
+    *) want="$1" jq -r '[.[] | select(.name == env.want or (.description | contains(env.want)))][0].name // empty' <<<"$monitors" ;;
   esac
 }
 
 window_for() {
-  hyprctl clients -j | jq -r --arg re "$1" '[.[] | select((.class | test($re)) or (.initialClass | test($re)))][0].address // empty'
+  hyprctl clients -j | re="$1" jq -r '[.[] | select((.class | test(env.re)) or (.initialClass | test(env.re)))][0].address // empty'
+}
+
+move_window() { # <workspace> <address>
+  hyprctl dispatch "hl.dsp.window.move({ workspace = $(lua_str "$1"), window = $(lua_str "address:$2"), follow = false })" >/dev/null
 }
 
 launched=0
+number=0
 while IFS= read -r app; do
-  name=$(jq -r '.name // .exec' <<<"$app")
+  number=$((number + 1))
   exec_cmd=$(jq -r '.exec // empty' <<<"$app")
   match=$(jq -r '.match // empty' <<<"$app")
   ws=$(jq -r '.workspace // empty' <<<"$app")
@@ -50,7 +117,7 @@ while IFS= read -r app; do
   [[ -n $match ]] && addr=$(window_for "$match")
 
   if [[ -n $addr ]]; then
-    [[ -n $ws ]] && hyprctl dispatch "hl.dsp.window.move({ workspace = $(lua_str "$ws"), window = $(lua_str "address:$addr"), follow = false })" >/dev/null
+    [[ -n $ws ]] && move_window "$ws" "$addr"
   elif [[ -n $exec_cmd ]]; then
     if [[ -n $ws ]]; then
       hyprctl dispatch "hl.dsp.exec_cmd($(lua_str "uwsm-app -- $exec_cmd"), { workspace = $(lua_str "$ws silent") })" >/dev/null
@@ -66,12 +133,12 @@ while IFS= read -r app; do
         sleep 0.25
       done
       # Some apps (web apps) ignore the launch rule; move them explicitly.
-      [[ -n $addr && -n $ws ]] && hyprctl dispatch "hl.dsp.window.move({ workspace = $(lua_str "$ws"), window = $(lua_str "address:$addr"), follow = false })" >/dev/null
+      [[ -n $addr && -n $ws ]] && move_window "$ws" "$addr"
     else
       sleep 1
     fi
   else
-    echo "skip $name: no exec and no open window" >&2
+    echo "workmode-run: skipped app $number: no exec and no open window" >&2
     continue
   fi
 
@@ -81,7 +148,10 @@ done < <(jq -c '.apps[]?' <<<"$mode")
 focus=$(jq -r '.focus // (.apps[0].workspace // empty)' <<<"$mode")
 [[ -n $focus ]] && hyprctl dispatch "hl.dsp.focus({ workspace = $(lua_str "$focus") })" >/dev/null
 
-mkdir -p "$HOME/.local/state/omarchy"
-printf '%s\n' "$mode_id" >"$HOME/.local/state/omarchy/workmode-current"
-omarchy-notification-send -g "$(jq -r '.icon // "󰕮"' <<<"$mode")" "$(jq -r '.name' <<<"$mode") mode ready" \
+# Remember the mode: written to an owner-only temp file, then renamed into place.
+mkdir -p "$state_dir"
+if tmp=$(mktemp "$state_dir/.workmode-current.XXXXXX"); then
+  printf '%s\n' "$mode_id" >"$tmp" && mv -f -- "$tmp" "$state_file" || rm -f -- "$tmp"
+fi
+omarchy-notification-send -g 󰕮 "Work mode ready" \
   "$([[ $launched -gt 0 ]] && echo "Opened $launched app(s), arranged the rest" || echo "Arranged your open apps")"

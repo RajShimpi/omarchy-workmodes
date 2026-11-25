@@ -2,17 +2,21 @@
   "schemaVersion": 1,
   "id": "techspawn.workmodes",
   "name": "Work Modes",
-  "version": "1.0.0",
-  "author": "Techspawn",
+  "version": "1.1.0",
+  "author": "Raj Shimpi",
   "license": "MIT",
-  "description": "One click sets up a work mode: opens (or reuses) the apps you need and puts each on its workspace and screen.",
+  "description": "One click sets up a work mode: opens (or reuses) the apps you listed and puts each on its workspace and screen.",
+  "repository": "https://github.com/RajShimpi/omarchy-workmodes",
   "kinds": ["bar-widget"],
-  "entryPoints": { "barWidget": "Panel.qml" },
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
   "barWidget": {
     "displayName": "Work Modes",
-    "description": "Open and arrange the apps for Support, Development, Meetings…",
+    "description": "Open and arrange the apps for a work mode",
     "category": "Productivity",
     "allowMultiple": false,
-    "defaultSection": "left"
+    "defaultSection": "left",
+    "aliases": ["workspaces", "layout", "session"]
   }
 }

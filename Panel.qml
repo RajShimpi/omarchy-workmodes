@@ -16,7 +16,7 @@ Panel {
 
   readonly property string configPath: Quickshell.env("HOME") + "/.config/omarchy/workmodes.json"
   readonly property string statePath: Quickshell.env("HOME") + "/.local/state/omarchy/workmode-current"
-  readonly property string runScript: Qt.resolvedUrl("scripts/workmode-run").toString().replace(/^file:\/\//, "")
+  readonly property string runScript: decodeURIComponent(Qt.resolvedUrl("scripts/workmode-run").toString().replace(/^file:\/\//, ""))
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
 
@@ -31,7 +31,12 @@ Panel {
   function parse(text) {
     try {
       var d = JSON.parse(text)
-      modes = Array.isArray(d.modes) ? d.modes : []
+      modes = (Array.isArray(d.modes) ? d.modes : []).filter(function(m) { return m && m.id }).map(function(m) {
+        var apps = (Array.isArray(m.apps) ? m.apps : []).filter(function(a) { return !!a })
+        return { id: String(m.id), name: String(m.name || m.id), icon: String(m.icon || ""),
+                 description: String(m.description || ""), apps: apps }
+      })
+      cursor = -1
       error = ""
     } catch (e) {
       modes = []
@@ -46,9 +51,33 @@ Panel {
     runProc.running = true
   }
 
+  // The first time, writes a starter file; an existing file is left as it is.
   function editConfig() {
-    Quickshell.execDetached(["omarchy-launch-editor", configPath])
-    close()
+    if (!initProc.running) initProc.running = true
+  }
+
+  // Owner-only settings and state files, also after an editor rewrote them.
+  function secureFiles() {
+    if (!secureProc.running) secureProc.running = true
+  }
+
+  onOpenedChanged: if (opened) { configFile.reload(); stateFile.reload(); secureFiles() }
+  Component.onCompleted: secureFiles()
+
+  Process {
+    id: secureProc
+    command: [root.runScript, "--secure"]
+  }
+
+  Process {
+    id: initProc
+    command: [root.runScript, "--init"]
+    onExited: function(code) {
+      if (code !== 0) { root.error = "Couldn't create " + root.configPath; return }
+      configFile.reload()
+      Quickshell.execDetached(["omarchy-launch-editor", root.configPath])
+      root.close()
+    }
   }
 
   IpcHandler {
@@ -60,15 +89,17 @@ Panel {
   }
 
   FileView {
+    id: configFile
     path: root.configPath
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
-    onLoaded: root.parse(text())
-    onLoadFailed: root.error = "No config yet: " + root.configPath
+    onLoaded: { root.parse(text()); root.secureFiles() }
+    onLoadFailed: { root.modes = []; root.error = "No settings yet. Press Edit modes to create " + root.configPath }
   }
 
   FileView {
+    id: stateFile
     path: root.statePath
     watchChanges: true
     printErrors: false
@@ -81,6 +112,7 @@ Panel {
     stderr: StdioCollector { waitForEnd: true; onStreamFinished: if (text.trim() !== "") console.warn("workmode-run: " + text.trim()) }
     onExited: function(code) {
       root.running = ""
+      stateFile.reload()
       if (code === 0) root.close()
     }
   }
@@ -130,6 +162,7 @@ Panel {
           width: parent.width
           spacing: Style.space(14)
           Text {
+            textFormat: Text.PlainText
             text: "󰕮"
             color: root.fg
             font.family: root.font
@@ -140,6 +173,7 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
             Text {
+              textFormat: Text.PlainText
               text: "Work Modes"
               color: root.fg
               font.family: root.font
@@ -147,6 +181,7 @@ Panel {
               font.bold: true
             }
             Text {
+              textFormat: Text.PlainText
               text: (root.running !== "" ? "SETTING UP…" : root.currentMode ? "LAST: " + root.currentMode.name.toUpperCase() : "PICK A MODE")
               color: Qt.darker(root.fg, 1.4)
               font.family: root.font
@@ -158,6 +193,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           visible: root.error !== ""
           width: parent.width
           wrapMode: Text.Wrap
@@ -189,6 +225,7 @@ Panel {
               spacing: Style.space(12)
 
               Text {
+                textFormat: Text.PlainText
                 text: card.isRunning ? "󰑓" : (card.modelData.icon || "󰕮")
                 color: root.fg
                 font.family: root.font
@@ -202,6 +239,7 @@ Panel {
                 width: parent.width - Style.space(60)
                 spacing: Style.space(3)
                 Text {
+                  textFormat: Text.PlainText
                   text: card.modelData.name
                   color: root.fg
                   font.family: root.font
@@ -209,6 +247,7 @@ Panel {
                   font.bold: true
                 }
                 Text {
+                  textFormat: Text.PlainText
                   visible: !!card.modelData.description
                   width: parent.width
                   wrapMode: Text.Wrap
@@ -218,10 +257,11 @@ Panel {
                   font.pixelSize: Style.font.caption
                 }
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width
                   wrapMode: Text.Wrap
                   text: (card.modelData.apps || []).map(function(a) {
-                    return (a.name || a.exec) + (a.workspace ? " →" + a.workspace : "")
+                    return String(a.name || a.exec || "app") + (a.workspace ? " →" + a.workspace : "")
                   }).join("   ")
                   color: Qt.darker(root.fg, 1.8)
                   font.family: root.font
