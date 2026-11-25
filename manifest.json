@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "techspawn.workmodes",
+  "name": "Work Modes",
+  "version": "1.0.0",
+  "author": "Techspawn",
+  "license": "MIT",
+  "description": "One click sets up a work mode: opens (or reuses) the apps you need and puts each on its workspace and screen.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Work Modes",
+    "description": "Open and arrange the apps for Support, Development, Meetings…",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "left"
+  }
+}
