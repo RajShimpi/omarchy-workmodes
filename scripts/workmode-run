@@ -22,6 +22,8 @@
 #     and starts nothing new once DEADLINE seconds have passed.
 #   - Only this process holds the lock. The run itself happens in a subshell
 #     that has closed the lock descriptor, so nothing it starts can keep it.
+#   - The marker of the mode set up last is written before the lock is
+#     released, by a child that has STEP seconds and no lock descriptor.
 #
 # Exit status of a run: 0 the mode is set up, 1 the mode or the settings can't
 # be used, 2 usage, 3 set up but some steps failed, 4 another mode is still
@@ -49,7 +51,7 @@ QUICK_LIMIT=10     # the same for --list, --secure and --init
 # TERM and five seconds later with KILL.
 if [[ ${WORKMODE_RUN_TIMED:-} != yes ]]; then
   case "${1:-}" in
-    ""|--list|--secure|--init|--settings) limit=$QUICK_LIMIT ;;
+    ""|--list|--secure|--init|--settings|--remember) limit=$QUICK_LIMIT ;;
     *) limit=$RUN_LIMIT ;;
   esac
   WORKMODE_RUN_TIMED=yes exec timeout --kill-after=5 "$limit" "$BASH" "$0" "$@"
@@ -168,14 +170,30 @@ list() {
   printf '%s\n' "$result" | head -c "$MAX_OUT"
 }
 
+# Remember a mode as the one set up last: written to a new owner-only file in
+# the state folder, then renamed into place, so an existing entry is replaced
+# and never written through. The folder has to be yours.
+remember() {
+  local tmp
+  [[ -n $1 ]] && (( ${#1} <= MAX_ID )) || return 1
+  mkdir -p -- "$state_dir" 2>/dev/null
+  [[ -d $state_dir && -O $state_dir ]] || return 1
+  tmp=$(mktemp -- "$state_dir/.workmode-current.XXXXXX") || return 1
+  if printf '%s\n' "$1" >"$tmp" && mv -fT -- "$tmp" "$state_file"; then return 0; fi
+  rm -f -- "$tmp"
+  return 1
+}
+
 private "$default_config" "$state_file"
 
 case "${1:-}" in
   --secure) exit 0 ;;
   --init) init_config; exit ;;
   --list) private "${2:-$default_config}"; list "${2:-$default_config}"; exit ;;
-  # Used by a run, below: the settings as text, read by a child of its own.
+  # Used by a run, below, each in a child of its own with a time limit: the
+  # settings as text, and the marker of the mode set up last.
   --settings) private "${2:-$default_config}"; settings "${2:-$default_config}"; exit ;;
+  --remember) remember "${2:-}"; exit ;;
   "") echo "usage: workmode-run <mode-id> [config] | --list [config] | --secure | --init" >&2; exit 2 ;;
 esac
 
@@ -387,24 +405,22 @@ if ! flock -n 9; then
   exit 4
 fi
 
-# Under the lock: only the run. The subshell closes the lock descriptor before
-# it does anything, so no process the run starts has it, and the lock can't
-# outlive this process. Everything in the run is a step with a time limit, and
-# the run starts nothing new after DEADLINE seconds.
+# Under the lock: the run, then the marker of the mode set up last. The subshell
+# closes the lock descriptor before it does anything, so no process the run
+# starts has it, and the lock can't outlive this process. Everything in the run
+# is a step with a time limit, and the run starts nothing new after DEADLINE
+# seconds.
 SECONDS=0
 result=$(exec 9<&-; set_up)
 status=$?
+# The marker is written while the lock is still held, so of two runs that
+# finish close together the one that ran last leaves its marker. It is written
+# by a child that has STEP seconds for it and does not get the lock descriptor.
+(( status == 0 )) && step "$BASH" "$0" --remember "$mode_id" 9>&-
 exec 9<&-
 (( status == 0 )) || exit "$status"
 read -r launched problems <<<"$result"
 [[ ${launched:-} =~ ^[0-9]+$ && ${problems:-} =~ ^[0-9]+$ ]] || exit 1
-
-# Remember the mode: written to a new owner-only file in the state folder, then
-# renamed into place, so an existing entry is replaced and never written
-# through. The folder has to be yours. The lock is no longer held here.
-if mkdir -p -- "$state_dir" 2>/dev/null && [[ -d $state_dir && -O $state_dir ]] && tmp=$(mktemp -- "$state_dir/.workmode-current.XXXXXX"); then
-  printf '%s\n' "$mode_id" >"$tmp" && mv -fT -- "$tmp" "$state_file" || rm -f -- "$tmp"
-fi
 
 if (( problems > 0 )); then
   notify -g 󰕮 "Work mode set up with problems" \

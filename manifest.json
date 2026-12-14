@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "techspawn.workmodes",
   "name": "Work Modes",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "author": "Raj Shimpi",
   "license": "MIT",
   "description": "One click sets up a work mode: opens (or reuses) the apps you listed and puts each on its workspace and screen.",

@@ -151,7 +151,7 @@ rm -f ~/.config/omarchy/workmodes.json ~/.local/state/omarchy/workmode-current
 | Path | Access |
 | --- | --- |
 | `~/.config/omarchy/workmodes.json` | Read, up to 256 KiB. Created only by **Edit modes** when missing. Group and other permissions are removed from it every time the plugin loads or runs, unless it is a symlink, which is read and left as it is. |
-| `~/.local/state/omarchy/workmode-current` | The id of the last mode used, owner-only (0600). Written to a new file and renamed into place, so an existing entry is replaced and never written through; not read when it is a symlink. |
+| `~/.local/state/omarchy/workmode-current` | The id of the last mode used, owner-only (0600). Written to a new file and renamed into place, so an existing entry is replaced and never written through; not read when it is a symlink. It is written before a run gives up its lock, with 5 seconds for it, so the mode that ran last is the one remembered. |
 | `$XDG_RUNTIME_DIR/omarchy-workmodes/` | An empty folder (0700) that is locked while a mode is being set up. No file is created or written for the lock. It goes away when you log out. Versions before 1.2.0 used the file `$XDG_RUNTIME_DIR/omarchy-workmodes.lock`, which is no longer touched. |
 
 ## Dependencies and limits
