@@ -9,6 +9,9 @@
 #
 # Config: ~/.config/omarchy/workmodes.json (see the plugin README). The "exec"
 # entries in it are commands that run as you.
+#
+# Exit status: 0 the mode is set up, 1 the mode or the settings can't be used,
+# 2 usage, 3 set up but some steps failed, 4 another mode is still being set up.
 set -uo pipefail
 
 default_config="$HOME/.config/omarchy/workmodes.json"
@@ -20,8 +23,9 @@ state_file="$state_dir/workmode-current"
 private() {
   local path mode
   for path; do
-    [[ -f $path && -O $path ]] || continue
-    mode=$(stat -Lc %a -- "$path") || continue
+    # A symlink is not followed: the file it points to is left as it is.
+    [[ -f $path && ! -L $path && -O $path ]] || continue
+    mode=$(stat -c %a -- "$path") || continue
     [[ $mode == *00 ]] || chmod go= -- "$path"
   done
 }
@@ -64,9 +68,20 @@ mode_id="$1"
 config="${2:-$default_config}"
 private "$config"
 
+# One run at a time. A second run started while this one is still waiting for
+# windows would launch the same apps again.
+lock_dir=${XDG_RUNTIME_DIR:-$state_dir}
+mkdir -p "$lock_dir" || exit 1
+exec 9>"$lock_dir/omarchy-workmodes.lock" || exit 1
+if ! flock -n 9; then
+  omarchy-notification-send -g 󰕮 "Work mode still being set up" "Wait for it to finish, then try again"
+  exit 4
+fi
+
 # Notifications and jq arguments are visible in the process list, so mode and
-# app names are not put in them.
-mode=$(id="$mode_id" jq -c '.modes[] | select(.id == env.id)' "$config" 2>/dev/null)
+# app names are not put in them. Ids are compared as text; the first mode with
+# the id is used.
+mode=$(id="$mode_id" jq -c 'first(.modes[]? | select(type == "object" and (.id | tostring) == env.id))' "$config" 2>/dev/null)
 if [[ -z $mode ]]; then
   omarchy-notification-send -g 󰕮 "Work mode not set up" "Check ~/.config/omarchy/workmodes.json"
   exit 1
@@ -81,7 +96,32 @@ lua_str() {
   printf '"%s"' "$s"
 }
 
-monitors=$(hyprctl monitors -j)
+# Steps that did not work. They are counted and reported at the end, instead of
+# calling the mode ready.
+problems=0
+problem() {
+  problems=$((problems + 1))
+  echo "workmode-run: $1" >&2
+}
+
+# Every question to Hyprland has a time limit, so a compositor that does not
+# answer can't keep the run (and its lock) going for ever.
+hypr() { timeout 5 hyprctl "$@"; }
+
+# Run one Hyprland dispatcher. hyprctl prints "ok" when it worked; anything
+# else ("warning: ...", "error: ...") or a failing exit status is a problem.
+dispatch() { # <what, for the log> <lua call>
+  local out
+  if ! out=$(hypr dispatch "$2" 2>&1) || [[ $out != ok ]]; then
+    problem "$1 failed: ${out:0:200}"
+    return 1
+  fi
+}
+
+if ! monitors=$(hypr monitors -j 2>/dev/null) || ! jq -e 'type == "array"' <<<"$monitors" >/dev/null 2>&1; then
+  omarchy-notification-send -g 󰕮 "Work mode not set up" "Hyprland did not answer"
+  exit 1
+fi
 external=$(jq -r '[.[] | select(.name | test("^(eDP|LVDS|DSI)-") | not)][0].name // empty' <<<"$monitors")
 internal=$(jq -r '[.[] | select(.name | test("^(eDP|LVDS|DSI)-"))][0].name // empty' <<<"$monitors")
 fallback=$(jq -r '.[0].name // empty' <<<"$monitors")
@@ -92,66 +132,102 @@ resolve_monitor() {
     ""|any) echo "" ;;
     external) echo "${external:-${internal:-$fallback}}" ;;
     internal) echo "${internal:-${external:-$fallback}}" ;;
-    *) want="$1" jq -r '[.[] | select(.name == env.want or (.description | contains(env.want)))][0].name // empty' <<<"$monitors" ;;
+    *) want="$1" jq -r '[.[] | select(.name == env.want or ((.description // "") | contains(env.want)))][0].name // empty' <<<"$monitors" ;;
   esac
 }
 
+# Is this a regular expression jq can use?
+valid_match() { re="$1" jq -n '"" | test(env.re)' >/dev/null 2>&1; }
+
+# The address of the first window whose class matches. Prints nothing when
+# there is none; fails only when Hyprland can't be asked.
 window_for() {
-  hyprctl clients -j | re="$1" jq -r '[.[] | select((.class | test(env.re)) or (.initialClass | test(env.re)))][0].address // empty'
+  local clients
+  clients=$(hypr clients -j 2>/dev/null) || return 1
+  re="$1" jq -r '[.[] | select(((.class // "") | test(env.re)) or ((.initialClass // "") | test(env.re)))][0].address // empty' <<<"$clients" 2>/dev/null
 }
 
 move_window() { # <workspace> <address>
-  hyprctl dispatch "hl.dsp.window.move({ workspace = $(lua_str "$1"), window = $(lua_str "address:$2"), follow = false })" >/dev/null
+  dispatch "moving a window" "hl.dsp.window.move({ workspace = $(lua_str "$1"), window = $(lua_str "address:$2"), follow = false })"
 }
 
 launched=0
 number=0
 while IFS= read -r app; do
   number=$((number + 1))
-  exec_cmd=$(jq -r '.exec // empty' <<<"$app")
-  match=$(jq -r '.match // empty' <<<"$app")
-  ws=$(jq -r '.workspace // empty' <<<"$app")
-  mon=$(resolve_monitor "$(jq -r '.monitor // empty' <<<"$app")")
+  exec_cmd=$(jq -r '.exec // empty | tostring' <<<"$app")
+  match=$(jq -r '.match // empty | tostring' <<<"$app")
+  ws=$(jq -r '.workspace // empty | tostring' <<<"$app")
+  want_mon=$(jq -r '.monitor // empty | tostring' <<<"$app")
+  mon=$(resolve_monitor "$want_mon")
+
+  # A match that is not a regular expression would never find the window, and
+  # the app would be launched again on every run. Skip the app and say so.
+  if [[ -n $match ]] && ! valid_match "$match"; then
+    problem "skipped app $number: its match is not a valid regular expression"
+    continue
+  fi
 
   addr=""
-  [[ -n $match ]] && addr=$(window_for "$match")
+  if [[ -n $match ]] && ! addr=$(window_for "$match"); then
+    problem "skipped app $number: Hyprland did not list the open windows"
+    continue
+  fi
 
   if [[ -n $addr ]]; then
     [[ -n $ws ]] && move_window "$ws" "$addr"
   elif [[ -n $exec_cmd ]]; then
     if [[ -n $ws ]]; then
-      hyprctl dispatch "hl.dsp.exec_cmd($(lua_str "uwsm-app -- $exec_cmd"), { workspace = $(lua_str "$ws silent") })" >/dev/null
+      dispatch "launching app $number" "hl.dsp.exec_cmd($(lua_str "uwsm-app -- $exec_cmd"), { workspace = $(lua_str "$ws silent") })" || continue
     else
-      hyprctl dispatch "hl.dsp.exec_cmd($(lua_str "uwsm-app -- $exec_cmd"))" >/dev/null
+      dispatch "launching app $number" "hl.dsp.exec_cmd($(lua_str "uwsm-app -- $exec_cmd"))" || continue
     fi
-    launched=$((launched + 1))
     # Wait for the window so the workspace exists before moving it.
     if [[ -n $match ]]; then
       for _ in $(seq 1 40); do
-        addr=$(window_for "$match")
+        addr=$(window_for "$match") || addr=""
         [[ -n $addr ]] && break
         sleep 0.25
       done
+      if [[ -z $addr ]]; then
+        problem "app $number was launched, but no matching window opened within 10 seconds"
+        continue
+      fi
+      launched=$((launched + 1))
       # Some apps (web apps) ignore the launch rule; move them explicitly.
-      [[ -n $addr && -n $ws ]] && move_window "$ws" "$addr"
+      [[ -n $ws ]] && move_window "$ws" "$addr"
     else
+      launched=$((launched + 1))
       sleep 1
     fi
   else
-    echo "workmode-run: skipped app $number: no exec and no open window" >&2
+    problem "skipped app $number: no exec and no open window"
     continue
   fi
 
-  [[ -n $ws && -n $mon ]] && hyprctl dispatch "hl.dsp.workspace.move({ workspace = $(lua_str "$ws"), monitor = $(lua_str "$mon") })" >/dev/null
-done < <(jq -c '.apps[]?' <<<"$mode")
+  if [[ -n $ws && -n $want_mon && $want_mon != any ]]; then
+    if [[ -n $mon ]]; then
+      dispatch "moving workspace to its screen" "hl.dsp.workspace.move({ workspace = $(lua_str "$ws"), monitor = $(lua_str "$mon") })"
+    else
+      # A screen that is not connected (a laptop away from its dock) is not a
+      # failure: the workspace stays where it is.
+      echo "workmode-run: app $number: its monitor is not connected, workspace left where it is" >&2
+    fi
+  fi
+done < <(jq -c '.apps[]? | select(type == "object")' <<<"$mode")
 
-focus=$(jq -r '.focus // (.apps[0].workspace // empty)' <<<"$mode")
-[[ -n $focus ]] && hyprctl dispatch "hl.dsp.focus({ workspace = $(lua_str "$focus") })" >/dev/null
+focus=$(jq -r '.focus // (.apps[0].workspace? // empty) | tostring' <<<"$mode" 2>/dev/null)
+[[ -n $focus ]] && dispatch "showing the focus workspace" "hl.dsp.focus({ workspace = $(lua_str "$focus") })"
 
 # Remember the mode: written to an owner-only temp file, then renamed into place.
-mkdir -p "$state_dir"
-if tmp=$(mktemp "$state_dir/.workmode-current.XXXXXX"); then
+if mkdir -p "$state_dir" && tmp=$(mktemp "$state_dir/.workmode-current.XXXXXX"); then
   printf '%s\n' "$mode_id" >"$tmp" && mv -f -- "$tmp" "$state_file" || rm -f -- "$tmp"
+fi
+
+if (( problems > 0 )); then
+  omarchy-notification-send -g 󰕮 "Work mode set up with problems" \
+    "$problems step(s) did not work. Check the apps in ~/.config/omarchy/workmodes.json"
+  exit 3
 fi
 omarchy-notification-send -g 󰕮 "Work mode ready" \
   "$([[ $launched -gt 0 ]] && echo "Opened $launched app(s), arranged the rest" || echo "Arranged your open apps")"

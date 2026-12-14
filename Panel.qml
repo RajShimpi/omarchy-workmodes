@@ -24,20 +24,54 @@ Panel {
   property string current: ""
   property string running: ""
   property string error: ""
+  // What went wrong the last time a mode was run; cleared by the next run.
+  property string runError: ""
   property int cursor: -1
 
+  // The panel lives in the long-running shell, so what a settings file can make
+  // it draw is limited: this many modes, this many apps named on a card.
+  readonly property int maxModes: 50
+  readonly property int maxApps: 12
+
   readonly property var currentMode: modes.filter(function(m) { return m.id === current })[0] || null
+
+  // The first `count` characters of `text`, never half of a glyph: the Nerd
+  // Font icons lie past U+FFFF and take two UTF-16 units each.
+  function firstGlyphs(text, count) {
+    var out = ""
+    for (var i = 0; i < text.length && count > 0; count--) {
+      var unit = text.charCodeAt(i)
+      var size = unit >= 0xD800 && unit <= 0xDBFF && i + 1 < text.length ? 2 : 1
+      out += text.substr(i, size)
+      i += size
+    }
+    return out
+  }
+
+  // One line for a card: the first maxApps apps with their workspaces.
+  function appSummary(apps) {
+    var shown = apps.slice(0, maxApps).map(function(a) {
+      return String(a.name || a.exec || "app").slice(0, 40) + (a.workspace ? " →" + String(a.workspace).slice(0, 20) : "")
+    })
+    if (apps.length > maxApps) shown.push("+" + (apps.length - maxApps) + " more")
+    return shown.join("   ")
+  }
 
   function parse(text) {
     try {
       var d = JSON.parse(text)
-      modes = (Array.isArray(d.modes) ? d.modes : []).filter(function(m) { return m && m.id }).map(function(m) {
-        var apps = (Array.isArray(m.apps) ? m.apps : []).filter(function(a) { return !!a })
-        return { id: String(m.id), name: String(m.name || m.id), icon: String(m.icon || ""),
-                 description: String(m.description || ""), apps: apps }
+      // The id is handed to the helper as it is, so an over-long one is left
+      // out rather than cut short.
+      var usable = (Array.isArray(d.modes) ? d.modes : []).filter(function(m) {
+        return m && typeof m === "object" && m.id !== undefined && m.id !== null && String(m.id) !== "" && String(m.id).length <= 100
+      })
+      modes = usable.slice(0, maxModes).map(function(m) {
+        var apps = (Array.isArray(m.apps) ? m.apps : []).filter(function(a) { return a && typeof a === "object" })
+        return { id: String(m.id), name: String(m.name || m.id).slice(0, 100), icon: firstGlyphs(String(m.icon || ""), 2),
+                 description: String(m.description || "").slice(0, 300), summary: appSummary(apps) }
       })
       cursor = -1
-      error = ""
+      error = usable.length > maxModes ? "Only the first " + maxModes + " modes are shown" : ""
     } catch (e) {
       modes = []
       error = "workmodes.json has an error: " + e.message
@@ -46,6 +80,7 @@ Panel {
 
   function run(id) {
     if (runProc.running) return
+    runError = ""
     running = id
     runProc.command = [runScript, id, configPath]
     runProc.running = true
@@ -61,7 +96,7 @@ Panel {
     if (!secureProc.running) secureProc.running = true
   }
 
-  onOpenedChanged: if (opened) { configFile.reload(); stateFile.reload(); secureFiles() }
+  onOpenedChanged: if (opened) { if (!runProc.running) runError = ""; configFile.reload(); stateFile.reload(); secureFiles() }
   Component.onCompleted: secureFiles()
 
   Process {
@@ -110,10 +145,16 @@ Panel {
   Process {
     id: runProc
     stderr: StdioCollector { waitForEnd: true; onStreamFinished: if (text.trim() !== "") console.warn("workmode-run: " + text.trim()) }
+    // The helper's exit status says how the run went (see scripts/workmode-run).
+    // Only a clean run closes the panel; anything else is said here as well as
+    // in the helper's notification.
     onExited: function(code) {
       root.running = ""
       stateFile.reload()
       if (code === 0) root.close()
+      else if (code === 3) root.runError = "The mode was set up, but some steps did not work. Check its apps in the settings."
+      else if (code === 4) root.runError = "Another mode is still being set up. Wait for it to finish."
+      else root.runError = "That mode could not be set up. Check the settings."
     }
   }
 
@@ -194,10 +235,10 @@ Panel {
 
         Text {
           textFormat: Text.PlainText
-          visible: root.error !== ""
+          visible: text !== ""
           width: parent.width
           wrapMode: Text.Wrap
-          text: root.error
+          text: root.runError !== "" ? root.runError : root.error
           color: Commons.Color.accent
           font.family: root.font
           font.pixelSize: Style.font.bodySmall
@@ -225,13 +266,20 @@ Panel {
               spacing: Style.space(12)
 
               Text {
+                id: cardIcon
                 textFormat: Text.PlainText
                 text: card.isRunning ? "󰑓" : (card.modelData.icon || "󰕮")
                 color: root.fg
                 font.family: root.font
                 font.pixelSize: Style.font.display
                 anchors.verticalCenter: parent.verticalCenter
-                RotationAnimation on rotation { running: card.isRunning; from: 0; to: 360; duration: 900; loops: Animation.Infinite }
+                // Spins while the mode is being set up, unless animations are
+                // off, and is put upright again when it stops.
+                RotationAnimation on rotation {
+                  running: card.isRunning && Style.duration(900) > 0
+                  from: 0; to: 360; duration: Style.duration(900); loops: Animation.Infinite
+                  onRunningChanged: if (!running) cardIcon.rotation = 0
+                }
               }
 
               Column {
@@ -240,6 +288,8 @@ Panel {
                 spacing: Style.space(3)
                 Text {
                   textFormat: Text.PlainText
+                  width: parent.width
+                  elide: Text.ElideRight
                   text: card.modelData.name
                   color: root.fg
                   font.family: root.font
@@ -260,9 +310,7 @@ Panel {
                   textFormat: Text.PlainText
                   width: parent.width
                   wrapMode: Text.Wrap
-                  text: (card.modelData.apps || []).map(function(a) {
-                    return String(a.name || a.exec || "app") + (a.workspace ? " →" + a.workspace : "")
-                  }).join("   ")
+                  text: card.modelData.summary
                   color: Qt.darker(root.fg, 1.8)
                   font.family: root.font
                   font.pixelSize: Style.font.caption

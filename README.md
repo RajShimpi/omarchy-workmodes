@@ -22,14 +22,23 @@ Plugin id: `techspawn.workmodes`
 
 Windows are only moved when you run a mode. Nothing is closed.
 
+A step that does not work is not passed over: when Hyprland refuses a launch or
+a move, when a launched app shows no matching window within 10 seconds, or when
+a `match` is not a valid regular expression (that app is skipped, not launched),
+the notification says "Work mode set up with problems" with the number of steps,
+and the panel stays open with the same message. The details go to the shell log.
+Only one mode is set up at a time: a second run while the first is still waiting
+for windows is refused, so no app is launched twice.
+
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/RajShimpi/omarchy-workmodes
-omarchy bar put techspawn.workmodes
+omarchy plugin add https://github.com/RajShimpi/omarchy-workmodes --enable
 ```
 
-Open the panel and click **Edit modes**.
+That is the whole install: the widget appears in the bar (left side by default;
+`omarchy bar put techspawn.workmodes --section right` moves it). Open the panel
+and click **Edit modes**.
 
 ## Settings
 
@@ -62,8 +71,8 @@ read.
 
 | Mode key | Meaning |
 | --- | --- |
-| `id` | Required, unique. |
-| `name`, `description`, `icon` | What the card shows. `icon` is a Nerd Font glyph; it is also used on the bar. |
+| `id` | Required, at most 100 characters. If two modes share an id, the first one is used. |
+| `name`, `description`, `icon` | What the card shows. `icon` is a Nerd Font glyph (one or two characters); it is also used on the bar. |
 | `focus` | Workspace to show at the end. Defaults to the first app's workspace. |
 | `apps` | The apps, handled in order. |
 
@@ -71,9 +80,11 @@ read.
 | --- | --- |
 | `name` | Label on the card. |
 | `exec` | Command to launch, run through `uwsm-app --`. Without it the app is only moved when it is already open. |
-| `match` | Regular expression tested against the window class and initial class (`hyprctl clients`). The first matching window is reused. Without it the app is launched every time. |
+| `match` | Regular expression (as `jq` understands it) tested against the window class and initial class (`hyprctl clients`). The first matching window is reused. Without it the app is launched every time. |
 | `workspace` | Where the window goes. |
-| `monitor` | Screen for that workspace: `external`, `internal`, a connector name such as `DP-1`, or part of the monitor description. Empty or `any` leaves it. |
+| `monitor` | Screen for that workspace: `external`, `internal`, a connector name such as `DP-1`, or part of the monitor description. Empty or `any` leaves it, and so does a screen that is not connected. |
+
+The panel shows the first 50 modes, and on each card the first 12 apps.
 
 ## Run a mode from a key or script
 
@@ -98,8 +109,9 @@ rm -f ~/.config/omarchy/workmodes.json ~/.local/state/omarchy/workmode-current
 
 | Path | Access |
 | --- | --- |
-| `~/.config/omarchy/workmodes.json` | Read. Created only by **Edit modes** when missing. Group and other permissions are removed from it every time the plugin loads or runs. |
-| `~/.local/state/omarchy/workmode-current` | The id of the last mode used, owner-only (0600). |
+| `~/.config/omarchy/workmodes.json` | Read. Created only by **Edit modes** when missing. Group and other permissions are removed from it every time the plugin loads or runs, unless it is a symlink, which is left as it is. |
+| `~/.local/state/omarchy/workmode-current` | The id of the last mode used, owner-only (0600), replaced by a rename. |
+| `$XDG_RUNTIME_DIR/omarchy-workmodes.lock` | An empty lock file held while a mode is being set up. It goes away when you log out. |
 
 ## Dependencies and limits
 
