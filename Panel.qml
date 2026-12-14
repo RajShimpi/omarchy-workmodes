@@ -193,13 +193,14 @@ Panel {
       if (code === 0) root.close()
       else if (code === 3) root.runError = "The mode was set up, but some steps did not work. Check its apps in the settings."
       else if (code === 4) root.runError = "Another mode is still being set up. Wait for it to finish."
+      else if (code === 124) root.runError = "Setting up that mode took too long and was stopped."
       else root.runError = "That mode could not be set up. Check the settings."
     }
   }
 
-  // The helper ends a run by itself in about two minutes at the most (see its
-  // limits). Should it ever not, the run is stopped here, which also frees its
-  // lock.
+  // The helper puts itself under a hard time limit of 150 seconds, however it
+  // is started (see scripts/workmode-run). This is a second one for runs
+  // started here.
   Timer {
     interval: 180000
     running: runProc.running

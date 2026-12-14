@@ -30,10 +30,18 @@ and the panel stays open with the same message. The details go to the shell log.
 Only one mode is set up at a time: a second run while the first is still waiting
 for windows is refused, so no app is launched twice.
 
-A run is bounded: it sets up the first 12 apps of a mode, every question to
-Hyprland has 5 seconds, and nothing new is started once 90 seconds have passed.
-What was left out is counted as a step that did not work. So a run, and the
-lock it holds, ends in about two minutes at the very most.
+A run is bounded, however it is started (panel, key or script):
+
+- It sets up the first 12 apps of a mode, every question to Hyprland has 5
+  seconds, and nothing new is started once 90 seconds have passed. What was
+  left out is counted as a step that did not work.
+- The settings are read before the lock is taken, by a child that has 5 seconds
+  for it. A file that can't be read in time ends the run with nothing locked.
+- The helper puts itself under a hard limit of 150 seconds. When that is
+  reached it is stopped together with everything it started, the lock is free
+  again, and a notification says the mode was stopped (exit status 124).
+- Only the helper itself holds the lock. The run happens in a subshell that has
+  closed the lock descriptor, so no process it starts can keep the lock.
 
 ## Install
 
@@ -113,6 +121,18 @@ keeps anything. A read that takes longer than eight seconds is stopped.
 omarchy-shell techspawn.workmodes run development
 omarchy-shell techspawn.workmodes toggle
 ```
+
+Those go through the panel. The helper can also be run by itself, and holds to
+the same limits there:
+
+```bash
+~/.config/omarchy/plugins/techspawn.workmodes/scripts/workmode-run development
+```
+
+Its exit status is `0` when the mode is set up, `3` when it is set up but some
+steps did not work, `1` when the mode or the settings can't be used, `4` when
+another mode is still being set up, and `124` when it was stopped by its time
+limit.
 
 ## Remove
 
