@@ -8,6 +8,10 @@ import qs.Ui
 // Work Modes: each mode is a list of apps with a workspace and a screen.
 // Picking one runs scripts/workmode-run, which reuses open windows or
 // launches what is missing. Modes live in ~/.config/omarchy/workmodes.json.
+//
+// The panel runs inside the desktop shell and never reads that file, or the
+// state file, itself. scripts/workmode-run --list reads them within fixed
+// limits and hands over a bounded list; apply() checks the same limits again.
 Panel {
   id: root
   moduleName: "techspawn.workmodes"
@@ -15,7 +19,6 @@ Panel {
   manageIpc: false
 
   readonly property string configPath: Quickshell.env("HOME") + "/.config/omarchy/workmodes.json"
-  readonly property string statePath: Quickshell.env("HOME") + "/.local/state/omarchy/workmode-current"
   readonly property string runScript: decodeURIComponent(Qt.resolvedUrl("scripts/workmode-run").toString().replace(/^file:\/\//, ""))
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
@@ -28,10 +31,14 @@ Panel {
   property string runError: ""
   property int cursor: -1
 
-  // The panel lives in the long-running shell, so what a settings file can make
-  // it draw is limited: this many modes, this many apps named on a card.
+  // The same limits as in scripts/workmode-run. The helper applies them before
+  // anything reaches the shell; apply() applies them again to what it is given.
+  // maxApps is also how many apps one run sets up.
   readonly property int maxModes: 50
   readonly property int maxApps: 12
+  readonly property int maxId: 100
+  // The helper never prints more than this many bytes.
+  readonly property int maxOutput: 524288
 
   readonly property var currentMode: modes.filter(function(m) { return m.id === current })[0] || null
 
@@ -48,38 +55,78 @@ Panel {
     return out
   }
 
-  // One line for a card: the first maxApps apps with their workspaces.
-  function appSummary(apps) {
-    var shown = apps.slice(0, maxApps).map(function(a) {
-      return String(a.name || a.exec || "app").slice(0, 40) + (a.workspace ? " →" + String(a.workspace).slice(0, 20) : "")
-    })
-    if (apps.length > maxApps) shown.push("+" + (apps.length - maxApps) + " more")
+  // One line for a card: the first maxApps apps with their workspaces, and how
+  // many more the mode has. A run sets up only the first maxApps.
+  function appSummary(apps, count) {
+    var shown = []
+    for (var i = 0; i < apps.length && i < maxApps; i++) {
+      var a = apps[i]
+      if (!a || typeof a !== "object") continue
+      shown.push(String(a.name || "app").slice(0, 40) + (a.workspace ? " →" + String(a.workspace).slice(0, 20) : ""))
+    }
+    var extra = Math.floor(Number(count) || 0) - maxApps
+    if (extra > 0) shown.push("+" + Math.min(extra, 999) + " not set up (" + maxApps + " apps a mode)")
     return shown.join("   ")
   }
 
-  function parse(text) {
+  // Takes what "workmode-run --list" printed. Nothing is parsed past
+  // maxOutput, and no more than maxModes modes are kept, whatever the text
+  // holds.
+  function apply(text) {
+    var kept = []
+    var over = false
+    var last = ""
     try {
+      if (text.length > maxOutput) throw new Error("the list is too large")
       var d = JSON.parse(text)
-      // The id is handed to the helper as it is, so an over-long one is left
-      // out rather than cut short.
-      var usable = (Array.isArray(d.modes) ? d.modes : []).filter(function(m) {
-        return m && typeof m === "object" && m.id !== undefined && m.id !== null && String(m.id) !== "" && String(m.id).length <= 100
-      })
-      modes = usable.slice(0, maxModes).map(function(m) {
-        var apps = (Array.isArray(m.apps) ? m.apps : []).filter(function(a) { return a && typeof a === "object" })
-        return { id: String(m.id), name: String(m.name || m.id).slice(0, 100), icon: firstGlyphs(String(m.icon || ""), 2),
-                 description: String(m.description || "").slice(0, 300), summary: appSummary(apps) }
-      })
-      cursor = -1
-      error = usable.length > maxModes ? "Only the first " + maxModes + " modes are shown" : ""
+      var all = d && Array.isArray(d.modes) ? d.modes : []
+      over = !!(d && d.cut)
+      last = d && typeof d.current === "string" ? d.current.slice(0, maxId) : ""
+      for (var i = 0; i < all.length; i++) {
+        var m = all[i]
+        // The id is handed to the helper as it is, so an over-long one is left
+        // out rather than cut short.
+        if (!m || typeof m !== "object" || m.id === undefined || m.id === null || String(m.id) === "" || String(m.id).length > maxId) continue
+        if (kept.length >= maxModes) { over = true; break }
+        kept.push({ id: String(m.id), name: String(m.name || m.id).slice(0, 100), icon: firstGlyphs(String(m.icon || ""), 2),
+                    description: String(m.description || "").slice(0, 300),
+                    summary: appSummary(Array.isArray(m.apps) ? m.apps : [], m.appCount) })
+      }
+      error = over ? "Only the first " + maxModes + " modes are shown" : ""
     } catch (e) {
-      modes = []
-      error = "workmodes.json has an error: " + e.message
+      kept = []
+      error = "The modes could not be read: " + e.message
     }
+    modes = kept
+    current = last
+    if (cursor >= kept.length) cursor = -1
+  }
+
+  // Reads the settings and the last mode again through the helper. One read
+  // at a time: a request that comes in while one is running is done right
+  // after it, so the list never ends up older than the last request.
+  property bool loadAgain: false
+  function load() {
+    if (loadProc.running) { loadAgain = true; return }
+    loadAgain = false
+    loadProc.command = [runScript, "--list", configPath]
+    loadProc.running = true
+  }
+
+  function loaded(code, out, err) {
+    if (code === 0) { apply(out); return }
+    modes = []
+    cursor = -1
+    if (code === 3) error = "No settings yet. Press Edit modes to create " + configPath
+    else if (code === 4) error = "workmodes.json is larger than 256 KiB, so it was not read."
+    else if (code === 5) error = "workmodes.json can't be used: " + String(err || "").split("\n")[0].slice(0, 300)
+    else error = "workmodes.json could not be read"
   }
 
   function run(id) {
     if (runProc.running) return
+    id = String(id)
+    if (id === "" || id.length > maxId) { runError = "That mode could not be set up. Check the settings."; return }
     runError = ""
     running = id
     runProc.command = [runScript, id, configPath]
@@ -91,17 +138,28 @@ Panel {
     if (!initProc.running) initProc.running = true
   }
 
-  // Owner-only settings and state files, also after an editor rewrote them.
-  function secureFiles() {
-    if (!secureProc.running) secureProc.running = true
+  // Read once at start, so the bar icon and the first opening have the modes,
+  // and again on every opening, which picks up what was edited in between.
+  onOpenedChanged: if (opened) { if (!runProc.running) runError = ""; load() }
+  Component.onCompleted: load()
+
+  // Every call of the helper also makes the settings and state files
+  // owner-only, as it does after an editor rewrote them.
+  Process {
+    id: loadProc
+    stdout: StdioCollector { id: loadOut }
+    stderr: StdioCollector { id: loadErr }
+    onExited: function(code) {
+      root.loaded(code, loadOut.text, loadErr.text)
+      if (root.loadAgain) root.load()
+    }
   }
 
-  onOpenedChanged: if (opened) { if (!runProc.running) runError = ""; configFile.reload(); stateFile.reload(); secureFiles() }
-  Component.onCompleted: secureFiles()
-
-  Process {
-    id: secureProc
-    command: [root.runScript, "--secure"]
+  // A read that has not finished after eight seconds is stopped.
+  Timer {
+    interval: 8000
+    running: loadProc.running
+    onTriggered: loadProc.running = false
   }
 
   Process {
@@ -109,7 +167,7 @@ Panel {
     command: [root.runScript, "--init"]
     onExited: function(code) {
       if (code !== 0) { root.error = "Couldn't create " + root.configPath; return }
-      configFile.reload()
+      root.load()
       Quickshell.execDetached(["omarchy-launch-editor", root.configPath])
       root.close()
     }
@@ -123,39 +181,29 @@ Panel {
     function run(id: string): void { root.run(id) }
   }
 
-  FileView {
-    id: configFile
-    path: root.configPath
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: { root.parse(text()); root.secureFiles() }
-    onLoadFailed: { root.modes = []; root.error = "No settings yet. Press Edit modes to create " + root.configPath }
-  }
-
-  FileView {
-    id: stateFile
-    path: root.statePath
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.current = text().trim()
-  }
-
   Process {
     id: runProc
-    stderr: StdioCollector { waitForEnd: true; onStreamFinished: if (text.trim() !== "") console.warn("workmode-run: " + text.trim()) }
+    stderr: StdioCollector { waitForEnd: true; onStreamFinished: if (text.trim() !== "") console.warn("workmode-run: " + text.trim().slice(0, 2000)) }
     // The helper's exit status says how the run went (see scripts/workmode-run).
     // Only a clean run closes the panel; anything else is said here as well as
     // in the helper's notification.
     onExited: function(code) {
       root.running = ""
-      stateFile.reload()
+      root.load()
       if (code === 0) root.close()
       else if (code === 3) root.runError = "The mode was set up, but some steps did not work. Check its apps in the settings."
       else if (code === 4) root.runError = "Another mode is still being set up. Wait for it to finish."
       else root.runError = "That mode could not be set up. Check the settings."
     }
+  }
+
+  // The helper ends a run by itself in about two minutes at the most (see its
+  // limits). Should it ever not, the run is stopped here, which also frees its
+  // lock.
+  Timer {
+    interval: 180000
+    running: runProc.running
+    onTriggered: runProc.running = false
   }
 
   implicitWidth: button.implicitWidth

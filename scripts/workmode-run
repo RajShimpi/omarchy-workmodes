@@ -4,19 +4,37 @@
 # workspace on the requested screen. Finally focus the mode's focus workspace.
 #
 #   workmode-run <mode-id> [config]
-#   workmode-run --secure   make the settings and state files owner-only
-#   workmode-run --init     create a starter settings file if there is none
+#   workmode-run --list [config]   print the modes for the panel, as JSON
+#   workmode-run --secure          make the settings and state files owner-only
+#   workmode-run --init            create a starter settings file if there is none
 #
 # Config: ~/.config/omarchy/workmodes.json (see the plugin README). The "exec"
 # entries in it are commands that run as you.
 #
-# Exit status: 0 the mode is set up, 1 the mode or the settings can't be used,
-# 2 usage, 3 set up but some steps failed, 4 another mode is still being set up.
+# Everything is bounded. The settings file is read only up to MAX_BYTES; the
+# panel is given at most MAX_MODES modes; a run sets up at most MAX_APPS apps,
+# gives every single step STEP seconds, and starts nothing new once DEADLINE
+# seconds have passed. So a run, and the lock it holds, ends in about two
+# minutes at the very most.
+#
+# Exit status of a run: 0 the mode is set up, 1 the mode or the settings can't
+# be used, 2 usage, 3 set up but some steps failed, 4 another mode is still
+# being set up.
+# Exit status of --list: 0 printed, 3 no settings file, 4 file too large,
+# 5 not usable (the reason is one line on stderr).
 set -uo pipefail
 
 default_config="$HOME/.config/omarchy/workmodes.json"
 state_dir="$HOME/.local/state/omarchy"
 state_file="$state_dir/workmode-current"
+
+MAX_BYTES=262144   # largest settings file that is read
+MAX_MODES=50       # modes handed to the panel
+MAX_APPS=12        # apps set up by one run, and named on a card
+MAX_ID=100         # longest mode id
+MAX_OUT=524288     # most that --list prints
+STEP=5             # seconds for one question to Hyprland, jq or a notification
+DEADLINE=90        # seconds after which a run starts nothing new
 
 # Keep our files owner-only, also those written by older versions or by your
 # editor. Only the mode changes, never the content.
@@ -56,34 +74,124 @@ JSON
   )
 }
 
+# The settings as text, never more than MAX_BYTES of them.
+# Fails with 3 when there is no file, 4 when it is too large, 5 when it can't
+# be read.
+settings() {
+  local size
+  [[ -e $1 ]] || return 3
+  [[ -f $1 && -r $1 ]] || return 5
+  size=$(stat -L -c %s -- "$1" 2>/dev/null) || return 5
+  (( size <= MAX_BYTES )) || return 4
+  # The size was checked; head makes sure no more is read if the file grows.
+  head -c "$MAX_BYTES" -- "$1" | tr -d '\0'
+}
+
+# Shared by every jq program below: values as text, and the items of a list
+# (nothing when it is not a list).
+defs='
+def text: if type == "string" then . elif type == "number" or type == "boolean" then tostring else "" end;
+def items: if type == "array" then .[] else empty end;
+'
+
+# What the panel gets: at most MAX_MODES modes, each with its first MAX_APPS
+# apps and the number of apps it has, and the id of the mode set up last.
+list_filter=$defs'
+if type != "object" then error("the top level must be an object with \"modes\"") else . end
+| [ limit($maxModes + 1;
+      .modes | items | select(type == "object")
+      | (.id | text) as $id | select($id != "" and ($id | length) <= $maxId) ) ] as $modes
+| { current: env.current,
+    cut: (($modes | length) > $maxModes),
+    modes: [ $modes[0:$maxModes][]
+      | (.id | text) as $id
+      | [ .apps | items | select(type == "object") ] as $apps
+      | { id: $id,
+          name: ((.name | text) | if . == "" then $id else . end | .[0:100]),
+          icon: ((.icon | text) | .[0:2]),
+          description: ((.description | text) | .[0:300]),
+          appCount: ($apps | length),
+          apps: [ $apps[0:$maxApps][]
+            | (.name | text) as $name | (.exec | text) as $exec
+            | { name: ((if $name != "" then $name elif $exec != "" then $exec else "app" end) | .[0:40]),
+                workspace: ((.workspace | text) | .[0:20]) } ] } ] }
+'
+
+list() {
+  local text status current="" result
+  text=$(settings "$1")
+  status=$?
+  if (( status != 0 )); then
+    (( status == 5 )) && echo "it is not a file that can be read" >&2
+    return "$status"
+  fi
+  if ! command -v jq >/dev/null; then
+    echo "jq is not installed" >&2
+    return 5
+  fi
+  # The mode set up last. A state file that is a symlink is not read.
+  if [[ -f $state_file && ! -L $state_file ]]; then
+    current=$(head -c 512 -- "$state_file" 2>/dev/null | tr -d '\0' | head -n 1)
+  fi
+  if ! result=$(current="${current:0:MAX_ID}" timeout "$STEP" jq -c \
+    --argjson maxModes "$MAX_MODES" --argjson maxApps "$MAX_APPS" --argjson maxId "$MAX_ID" \
+    "$list_filter" <<<"$text" 2>&1); then
+    result=${result%%$'\n'*}
+    result=${result#jq: }
+    printf '%s\n' "${result:0:300}" >&2
+    return 5
+  fi
+  printf '%s\n' "$result" | head -c "$MAX_OUT"
+}
+
 private "$default_config" "$state_file"
 
 case "${1:-}" in
   --secure) exit 0 ;;
   --init) init_config; exit ;;
-  "") echo "usage: workmode-run <mode-id> [config] | --secure | --init" >&2; exit 2 ;;
+  --list) private "${2:-$default_config}"; list "${2:-$default_config}"; exit ;;
+  "") echo "usage: workmode-run <mode-id> [config] | --list [config] | --secure | --init" >&2; exit 2 ;;
 esac
 
 mode_id="$1"
 config="${2:-$default_config}"
 private "$config"
+SECONDS=0
+
+# Notifications and jq arguments are visible in the process list, so mode and
+# app names are not put in them. Nothing started here keeps the lock (fd 9).
+notify() { timeout "$STEP" omarchy-notification-send "$@" 9>&-; }
 
 # One run at a time. A second run started while this one is still waiting for
-# windows would launch the same apps again.
-lock_dir=${XDG_RUNTIME_DIR:-$state_dir}
-mkdir -p "$lock_dir" || exit 1
-exec 9>"$lock_dir/omarchy-workmodes.lock" || exit 1
+# windows would launch the same apps again. The lock is taken on a folder of
+# our own, so no file is created, written or truncated for it; the folder has
+# to be a real one that is yours.
+lock_dir="${XDG_RUNTIME_DIR:-$state_dir}/omarchy-workmodes"
+[[ -e $lock_dir || -L $lock_dir ]] || mkdir -p -m 700 -- "$lock_dir" 2>/dev/null
+if [[ ! -d $lock_dir || -L $lock_dir || ! -O $lock_dir ]] || ! exec 9<"$lock_dir"; then
+  notify -g 󰕮 "Work mode not set up" "Its lock folder can't be used"
+  exit 1
+fi
 if ! flock -n 9; then
-  omarchy-notification-send -g 󰕮 "Work mode still being set up" "Wait for it to finish, then try again"
+  notify -g 󰕮 "Work mode still being set up" "Wait for it to finish, then try again"
   exit 4
 fi
 
-# Notifications and jq arguments are visible in the process list, so mode and
-# app names are not put in them. Ids are compared as text; the first mode with
-# the id is used.
-mode=$(id="$mode_id" jq -c 'first(.modes[]? | select(type == "object" and (.id | tostring) == env.id))' "$config" 2>/dev/null)
+# The settings are read once, within MAX_BYTES. Ids are compared as text; the
+# first mode with the id is used.
+text=$(settings "$config")
+case $? in
+  0) ;;
+  4) notify -g 󰕮 "Work mode not set up" "workmodes.json is larger than 256 KiB"; exit 1 ;;
+  *) notify -g 󰕮 "Work mode not set up" "Check ~/.config/omarchy/workmodes.json"; exit 1 ;;
+esac
+mode=""
+if (( ${#mode_id} <= MAX_ID )); then
+  mode=$(id="$mode_id" timeout "$STEP" jq -c "$defs"'
+    if type == "object" then first(.modes | items | select(type == "object" and (.id | text) == env.id)) else empty end' <<<"$text" 2>/dev/null)
+fi
 if [[ -z $mode ]]; then
-  omarchy-notification-send -g 󰕮 "Work mode not set up" "Check ~/.config/omarchy/workmodes.json"
+  notify -g 󰕮 "Work mode not set up" "Check ~/.config/omarchy/workmodes.json"
   exit 1
 fi
 
@@ -104,9 +212,12 @@ problem() {
   echo "workmode-run: $1" >&2
 }
 
+out_of_time() { (( SECONDS >= DEADLINE )); }
+
 # Every question to Hyprland has a time limit, so a compositor that does not
-# answer can't keep the run (and its lock) going for ever.
-hypr() { timeout 5 hyprctl "$@"; }
+# answer can't keep the run (and its lock) going, and no more than 1 MiB of an
+# answer is taken.
+hypr() { timeout "$STEP" hyprctl "$@" 9>&- | head -c 1048576; }
 
 # Run one Hyprland dispatcher. hyprctl prints "ok" when it worked; anything
 # else ("warning: ...", "error: ...") or a failing exit status is a problem.
@@ -119,7 +230,7 @@ dispatch() { # <what, for the log> <lua call>
 }
 
 if ! monitors=$(hypr monitors -j 2>/dev/null) || ! jq -e 'type == "array"' <<<"$monitors" >/dev/null 2>&1; then
-  omarchy-notification-send -g 󰕮 "Work mode not set up" "Hyprland did not answer"
+  notify -g 󰕮 "Work mode not set up" "Hyprland did not answer"
   exit 1
 fi
 external=$(jq -r '[.[] | select(.name | test("^(eDP|LVDS|DSI)-") | not)][0].name // empty' <<<"$monitors")
@@ -137,28 +248,42 @@ resolve_monitor() {
 }
 
 # Is this a regular expression jq can use?
-valid_match() { re="$1" jq -n '"" | test(env.re)' >/dev/null 2>&1; }
+valid_match() { re="$1" timeout "$STEP" jq -n '"" | test(env.re)' >/dev/null 2>&1; }
 
 # The address of the first window whose class matches. Prints nothing when
 # there is none; fails only when Hyprland can't be asked.
 window_for() {
   local clients
   clients=$(hypr clients -j 2>/dev/null) || return 1
-  re="$1" jq -r '[.[] | select(((.class // "") | test(env.re)) or ((.initialClass // "") | test(env.re)))][0].address // empty' <<<"$clients" 2>/dev/null
+  re="$1" timeout "$STEP" jq -r '[.[] | select(((.class // "") | test(env.re)) or ((.initialClass // "") | test(env.re)))][0].address // empty' <<<"$clients" 2>/dev/null
 }
 
 move_window() { # <workspace> <address>
   dispatch "moving a window" "hl.dsp.window.move({ workspace = $(lua_str "$1"), window = $(lua_str "address:$2"), follow = false })"
 }
 
+# Only the first MAX_APPS apps of a mode are set up; more than that is said.
+app_count=$(jq "$defs"'[.apps | items | select(type == "object")] | length' <<<"$mode" 2>/dev/null)
+if [[ $app_count =~ ^[0-9]+$ ]] && (( app_count > MAX_APPS )); then
+  problem "the mode has $app_count apps: only the first $MAX_APPS are set up"
+fi
+
 launched=0
 number=0
 while IFS= read -r app; do
   number=$((number + 1))
+  if out_of_time; then
+    problem "out of time after $DEADLINE seconds: app $number and the ones after it were not set up"
+    break
+  fi
   exec_cmd=$(jq -r '.exec // empty | tostring' <<<"$app")
   match=$(jq -r '.match // empty | tostring' <<<"$app")
   ws=$(jq -r '.workspace // empty | tostring' <<<"$app")
   want_mon=$(jq -r '.monitor // empty | tostring' <<<"$app")
+  if (( ${#exec_cmd} > 4096 || ${#match} > 1024 || ${#ws} > 100 || ${#want_mon} > 200 )); then
+    problem "skipped app $number: one of its values is too long"
+    continue
+  fi
   mon=$(resolve_monitor "$want_mon")
 
   # A match that is not a regular expression would never find the window, and
@@ -182,15 +307,17 @@ while IFS= read -r app; do
     else
       dispatch "launching app $number" "hl.dsp.exec_cmd($(lua_str "uwsm-app -- $exec_cmd"))" || continue
     fi
-    # Wait for the window so the workspace exists before moving it.
+    # Wait for the window so the workspace exists before moving it: up to 10
+    # seconds, and never past the end of the run.
     if [[ -n $match ]]; then
       for _ in $(seq 1 40); do
         addr=$(window_for "$match") || addr=""
         [[ -n $addr ]] && break
+        out_of_time && break
         sleep 0.25
       done
       if [[ -z $addr ]]; then
-        problem "app $number was launched, but no matching window opened within 10 seconds"
+        problem "app $number was launched, but no matching window opened in time"
         continue
       fi
       launched=$((launched + 1))
@@ -214,20 +341,22 @@ while IFS= read -r app; do
       echo "workmode-run: app $number: its monitor is not connected, workspace left where it is" >&2
     fi
   fi
-done < <(jq -c '.apps[]? | select(type == "object")' <<<"$mode")
+done < <(jq -c --argjson maxApps "$MAX_APPS" "$defs"'[.apps | items | select(type == "object")][0:$maxApps][]' <<<"$mode")
 
 focus=$(jq -r '.focus // (.apps[0].workspace? // empty) | tostring' <<<"$mode" 2>/dev/null)
-[[ -n $focus ]] && dispatch "showing the focus workspace" "hl.dsp.focus({ workspace = $(lua_str "$focus") })"
+[[ -n $focus && ${#focus} -le 100 ]] && dispatch "showing the focus workspace" "hl.dsp.focus({ workspace = $(lua_str "$focus") })"
 
-# Remember the mode: written to an owner-only temp file, then renamed into place.
-if mkdir -p "$state_dir" && tmp=$(mktemp "$state_dir/.workmode-current.XXXXXX"); then
-  printf '%s\n' "$mode_id" >"$tmp" && mv -f -- "$tmp" "$state_file" || rm -f -- "$tmp"
+# Remember the mode: written to a new owner-only file in the state folder, then
+# renamed into place, so an existing entry is replaced and never written
+# through. The folder has to be yours.
+if mkdir -p -- "$state_dir" 2>/dev/null && [[ -d $state_dir && -O $state_dir ]] && tmp=$(mktemp -- "$state_dir/.workmode-current.XXXXXX"); then
+  printf '%s\n' "$mode_id" >"$tmp" && mv -fT -- "$tmp" "$state_file" || rm -f -- "$tmp"
 fi
 
 if (( problems > 0 )); then
-  omarchy-notification-send -g 󰕮 "Work mode set up with problems" \
+  notify -g 󰕮 "Work mode set up with problems" \
     "$problems step(s) did not work. Check the apps in ~/.config/omarchy/workmodes.json"
   exit 3
 fi
-omarchy-notification-send -g 󰕮 "Work mode ready" \
+notify -g 󰕮 "Work mode ready" \
   "$([[ $launched -gt 0 ]] && echo "Opened $launched app(s), arranged the rest" || echo "Arranged your open apps")"

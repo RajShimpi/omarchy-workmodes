@@ -30,6 +30,11 @@ and the panel stays open with the same message. The details go to the shell log.
 Only one mode is set up at a time: a second run while the first is still waiting
 for windows is refused, so no app is launched twice.
 
+A run is bounded: it sets up the first 12 apps of a mode, every question to
+Hyprland has 5 seconds, and nothing new is started once 90 seconds have passed.
+What was left out is counted as a step that did not work. So a run, and the
+lock it holds, ends in about two minutes at the very most.
+
 ## Install
 
 ```bash
@@ -84,7 +89,23 @@ read.
 | `workspace` | Where the window goes. |
 | `monitor` | Screen for that workspace: `external`, `internal`, a connector name such as `DP-1`, or part of the monitor description. Empty or `any` leaves it, and so does a screen that is not connected. |
 
-The panel shows the first 50 modes, and on each card the first 12 apps.
+### Limits
+
+The panel runs inside the desktop shell, so the amount it takes in is fixed:
+
+| Limit | Value | Past it |
+| --- | --- | --- |
+| Size of `workmodes.json` | 256 KiB | The file is not read and no mode runs; the panel and the notification say so. |
+| Modes | 50 | The first 50 are shown; the panel says so. |
+| Apps in a mode | 12 | The first 12 are set up; the card and the run say so. |
+| Mode `id` | 100 characters | The mode is left out. |
+| `exec` / `match` / `workspace` / `monitor` | 4096 / 1024 / 100 / 200 characters | That app is skipped and counted. |
+| Names and descriptions on a card | 100 and 300 characters | Cut. |
+
+The panel never reads the settings or the state file itself.
+`scripts/workmode-run --list` checks the size, applies the limits with `jq` and
+hands the panel the result; the panel checks the same limits again before it
+keeps anything. A read that takes longer than eight seconds is stopped.
 
 ## Run a mode from a key or script
 
@@ -109,9 +130,9 @@ rm -f ~/.config/omarchy/workmodes.json ~/.local/state/omarchy/workmode-current
 
 | Path | Access |
 | --- | --- |
-| `~/.config/omarchy/workmodes.json` | Read. Created only by **Edit modes** when missing. Group and other permissions are removed from it every time the plugin loads or runs, unless it is a symlink, which is left as it is. |
-| `~/.local/state/omarchy/workmode-current` | The id of the last mode used, owner-only (0600), replaced by a rename. |
-| `$XDG_RUNTIME_DIR/omarchy-workmodes.lock` | An empty lock file held while a mode is being set up. It goes away when you log out. |
+| `~/.config/omarchy/workmodes.json` | Read, up to 256 KiB. Created only by **Edit modes** when missing. Group and other permissions are removed from it every time the plugin loads or runs, unless it is a symlink, which is read and left as it is. |
+| `~/.local/state/omarchy/workmode-current` | The id of the last mode used, owner-only (0600). Written to a new file and renamed into place, so an existing entry is replaced and never written through; not read when it is a symlink. |
+| `$XDG_RUNTIME_DIR/omarchy-workmodes/` | An empty folder (0700) that is locked while a mode is being set up. No file is created or written for the lock. It goes away when you log out. Versions before 1.2.0 used the file `$XDG_RUNTIME_DIR/omarchy-workmodes.lock`, which is no longer touched. |
 
 ## Dependencies and limits
 
