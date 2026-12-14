@@ -37,7 +37,7 @@ omarchy plugin add https://github.com/RajShimpi/omarchy-workmodes --enable
 ```
 
 That is the whole install: the widget appears in the bar (left side by default;
-`omarchy bar put techspawn.workmodes --section right` moves it). Open the panel
+`omarchy bar move techspawn.workmodes --section right` moves it). Open the panel
 and click **Edit modes**.
 
 ## Settings
